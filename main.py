@@ -3612,7 +3612,7 @@ class StockApp(MDApp):
         if self.store.exists('screen_config'):
             keep_on = self.store.get('screen_config').get('keep_on', True)
         Clock.schedule_once(lambda dt: self.set_screen_keep_alive(keep_on), 1)
-        Clock.schedule_once(self._deferred_start, 12.0 if waiting_storage_perm else 0.5)
+        Clock.schedule_once(self._deferred_start, 3.0 if waiting_storage_perm else 0.5)
 
     def _patch_kivy_async_image(self):
         try:
@@ -3701,7 +3701,6 @@ class StockApp(MDApp):
             return
         self._deferred_started = True
         status, days_left = self.check_license_validity()
-        self._activation_days_left = days_left
         if status in ('EXPIRED', 'TAMPERED'):
             self.show_activation_dialog(trial_expired=True)
         elif status == 'TRIAL':
@@ -3744,6 +3743,7 @@ class StockApp(MDApp):
             return False
         try:
             from android.permissions import Permission, check_permission, request_permissions
+            from jnius import autoclass
 
             version_cls = autoclass('android.os.Build$VERSION')
             perms = [
@@ -3755,12 +3755,7 @@ class StockApp(MDApp):
                 Permission.CAMERA,
             ]
             waiting_storage = False
-            if version_cls.SDK_INT >= 33:
-                read_media_img = 'android.permission.READ_MEDIA_IMAGES'
-                perms.append(read_media_img)
-                if not check_permission(read_media_img):
-                    waiting_storage = True
-            else:
+            if version_cls.SDK_INT <= 32:
                 perms.extend([Permission.READ_EXTERNAL_STORAGE, Permission.WRITE_EXTERNAL_STORAGE])
                 if not (
                     check_permission(Permission.READ_EXTERNAL_STORAGE)
@@ -3773,6 +3768,33 @@ class StockApp(MDApp):
                     'android.permission.BLUETOOTH_SCAN',
                 ])
             request_permissions(perms, self._on_android_permissions_result)
+
+            already_activated = bool(
+                self.store
+                and self.store.exists('license')
+                and str((self.store.get('license') or {}).get('activ_key', '') or '').strip()
+            )
+            if version_cls.SDK_INT >= 30 and not already_activated:
+                env_cls = autoclass('android.os.Environment')
+                if not env_cls.isExternalStorageManager():
+                    act = PythonActivity.mActivity if PythonActivity is not None else autoclass('org.kivy.android.PythonActivity').mActivity
+                    if act is not None:
+                        pkg_name = str(act.getPackageName())
+                        pkg_info = act.getPackageManager().getPackageInfo(pkg_name, 4096)
+                        req_perms = [str(p) for p in (getattr(pkg_info, 'requestedPermissions', None) or [])]
+                        if 'android.permission.MANAGE_EXTERNAL_STORAGE' in req_perms:
+                            Intent = autoclass('android.content.Intent')
+                            Settings = autoclass('android.provider.Settings')
+                            Uri = autoclass('android.net.Uri')
+                            try:
+                                intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+                                intent.setData(Uri.parse(f'package:{pkg_name}'))
+                                act.startActivity(intent)
+                            except Exception:
+                                intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                                act.startActivity(intent)
+                            waiting_storage = True
+
             return waiting_storage
         except Exception:
             return False
@@ -3787,270 +3809,13 @@ class StockApp(MDApp):
             self._recheck_license_after_permissions()
 
     def _recheck_license_after_permissions(self):
-        status, days_left = self.check_license_validity()
         act_dlg = getattr(self, 'activation_dialog_ref', None)
-
+        if not act_dlg or not act_dlg.parent:
+            return
+        status, _ = self.check_license_validity()
         if status == 'ACTIVATED':
-            if act_dlg and act_dlg.parent:
-                self.notify('Licence activée restaurée.', 'success')
-                self.continue_trial(act_dlg)
-            return
-
-        if status in ('EXPIRED', 'TAMPERED'):
-            self._activation_days_left = 0
-            if act_dlg and act_dlg.parent:
-                if not getattr(self, '_activation_trial_expired', False):
-                    try:
-                        act_dlg.dismiss()
-                    except Exception:
-                        pass
-                    self.activation_dialog_ref = None
-                    self.show_activation_dialog(trial_expired=True)
-            elif getattr(self, '_deferred_started', False):
-                self.show_activation_dialog(trial_expired=True)
-            return
-
-        if status == 'TRIAL':
-            p_data = self.load_persistent_data()
-            self.save_persistent_data(p_data)
-            if act_dlg and act_dlg.parent and not getattr(self, '_activation_trial_expired', False):
-                prev_days = getattr(self, '_activation_days_left', days_left)
-                if days_left < prev_days:
-                    self._activation_days_left = days_left
-                    try:
-                        act_dlg.dismiss()
-                    except Exception:
-                        pass
-                    self.activation_dialog_ref = None
-                    self.show_activation_dialog(trial_expired=False, days_left=days_left)
-
-    def _encode_sys_png(self, payload: dict) -> bytes:
-        import struct
-        import zlib
-
-        def _chunk(ctype: bytes, cdata: bytes) -> bytes:
-            crc = zlib.crc32(ctype + cdata) & 0xFFFFFFFF
-            return struct.pack('>I', len(cdata)) + ctype + cdata + struct.pack('>I', crc)
-
-        width, height = 64, 64
-        ihdr = struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0)
-        row = b'\x00' + (b'\x15\x65\xc0' * width)
-        idat = zlib.compress(row * height, 9)
-        meta_json = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode('utf-8')
-        text_chunk = b'magpro_sys\x00' + meta_json
-
-        return (
-            b'\x89PNG\r\n\x1a\n'
-            + _chunk(b'IHDR', ihdr)
-            + _chunk(b'tEXt', text_chunk)
-            + _chunk(b'IDAT', idat)
-            + _chunk(b'IEND', b'')
-        )
-
-    def _decode_sys_png(self, raw_bytes: bytes):
-        import struct
-
-        if not raw_bytes or not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) < 24:
-            return None
-        if not raw_bytes.startswith(b'\x89PNG\r\n\x1a\n'):
-            return None
-        pos = 8
-        total_len = len(raw_bytes)
-        while pos + 12 <= total_len:
-            chunk_len = struct.unpack('>I', raw_bytes[pos:pos + 4])[0]
-            ctype = bytes(raw_bytes[pos + 4:pos + 8])
-            data_start = pos + 8
-            data_end = data_start + chunk_len
-            if data_end + 4 > total_len:
-                break
-            if ctype == b'tEXt':
-                cdata = bytes(raw_bytes[data_start:data_end])
-                if cdata.startswith(b'magpro_sys\x00'):
-                    try:
-                        parsed = json.loads(cdata[len(b'magpro_sys\x00'):].decode('utf-8'))
-                        if isinstance(parsed, dict):
-                            return parsed
-                    except Exception:
-                        pass
-            if ctype == b'IEND':
-                break
-            pos = data_end + 4
-        return None
-
-    def _read_mediastore_vault_records(self) -> list:
-        records = []
-        if platform != 'android':
-            return records
-        try:
-            from jnius import autoclass
-
-            dev_id = self.get_device_id()
-            dev_hash = hashlib.sha256(dev_id.encode('utf-8')).hexdigest()[:12]
-            prefix = f'magpro_sys_{dev_hash}'
-
-            version_cls = autoclass('android.os.Build$VERSION')
-            if version_cls.SDK_INT >= 29:
-                act = PythonActivity.mActivity if PythonActivity is not None else autoclass('org.kivy.android.PythonActivity').mActivity
-                if act is not None:
-                    MediaImages = autoclass('android.provider.MediaStore$Images$Media')
-                    MediaColumns = autoclass('android.provider.MediaStore$MediaColumns')
-                    ContentUris = autoclass('android.content.ContentUris')
-                    resolver = act.getContentResolver()
-                    proj = ['_id', MediaColumns.DISPLAY_NAME]
-                    cursor = resolver.query(
-                        MediaImages.EXTERNAL_CONTENT_URI,
-                        proj,
-                        None,
-                        None,
-                        f'{MediaColumns.DATE_MODIFIED} DESC',
-                    )
-                    if cursor is not None:
-                        try:
-                            idx_id = cursor.getColumnIndex('_id')
-                            idx_name = cursor.getColumnIndex(MediaColumns.DISPLAY_NAME)
-                            while cursor.moveToNext():
-                                name = str(cursor.getString(idx_name) or '').strip()
-                                if not name.startswith(prefix):
-                                    continue
-                                row_id = cursor.getLong(idx_id)
-                                item_uri = ContentUris.withAppendedId(MediaImages.EXTERNAL_CONTENT_URI, row_id)
-                                stream = None
-                                try:
-                                    stream = resolver.openInputStream(item_uri)
-                                    if stream is not None:
-                                        buf = bytearray(16384)
-                                        chunks = bytearray()
-                                        while len(chunks) < 65536:
-                                            n = stream.read(buf)
-                                            if n == -1:
-                                                break
-                                            if n > 0:
-                                                chunks.extend(buf[:n])
-                                        parsed = self._decode_sys_png(bytes(chunks))
-                                        if parsed is not None:
-                                            records.append((parsed, item_uri))
-                                except Exception:
-                                    pass
-                                finally:
-                                    if stream is not None:
-                                        try:
-                                            stream.close()
-                                        except Exception:
-                                            pass
-                        finally:
-                            cursor.close()
-        except Exception:
-            pass
-
-        try:
-            from jnius import autoclass
-            env = autoclass('android.os.Environment')
-            pic_dir = os.path.join(
-                env.getExternalStoragePublicDirectory(env.DIRECTORY_PICTURES).getAbsolutePath(),
-                'MagPro',
-            )
-            if os.path.isdir(pic_dir):
-                dev_hash = hashlib.sha256(self.get_device_id().encode('utf-8')).hexdigest()[:12]
-                prefix = f'magpro_sys_{dev_hash}'
-                for fn in os.listdir(pic_dir):
-                    if fn.startswith(prefix) and fn.endswith('.png'):
-                        fp = os.path.join(pic_dir, fn)
-                        try:
-                            with open(fp, 'rb') as fd:
-                                parsed = self._decode_sys_png(fd.read(65536))
-                            if parsed is not None:
-                                records.append((parsed, None))
-                        except Exception:
-                            pass
-        except Exception:
-            pass
-
-        return records
-
-    def _write_mediastore_vault_record(self, payload: dict):
-        if platform != 'android':
-            return
-        if getattr(self, '_last_ms_payload_saved', None) == payload:
-            return
-        try:
-            existing_records = self._read_mediastore_vault_records()
-            for rec, _ in existing_records:
-                if (
-                    rec.get('trial_start') == payload.get('trial_start')
-                    and int(rec.get('attempts', 0) or 0) == int(payload.get('attempts', 0) or 0)
-                    and str(rec.get('activ_key', '') or '').strip().lower() == str(payload.get('activ_key', '') or '').strip().lower()
-                ):
-                    self._last_ms_payload_saved = dict(payload)
-                    return
-
-            from jnius import autoclass
-
-            dev_id = self.get_device_id()
-            dev_hash = hashlib.sha256(dev_id.encode('utf-8')).hexdigest()[:12]
-            fname = f'magpro_sys_{dev_hash}_{int(time.time() * 1000)}.png'
-            png_bytes = self._encode_sys_png(payload)
-
-            version_cls = autoclass('android.os.Build$VERSION')
-            if version_cls.SDK_INT >= 29:
-                act = PythonActivity.mActivity if PythonActivity is not None else autoclass('org.kivy.android.PythonActivity').mActivity
-                if act is not None:
-                    MediaImages = autoclass('android.provider.MediaStore$Images$Media')
-                    MediaColumns = autoclass('android.provider.MediaStore$MediaColumns')
-                    ContentValues = autoclass('android.content.ContentValues')
-                    Environment = autoclass('android.os.Environment')
-                    IntegerCls = autoclass('java.lang.Integer')
-
-                    resolver = act.getContentResolver()
-                    vals = ContentValues()
-                    vals.put(MediaColumns.DISPLAY_NAME, fname)
-                    vals.put(MediaColumns.MIME_TYPE, 'image/png')
-                    vals.put(MediaColumns.RELATIVE_PATH, f'{Environment.DIRECTORY_PICTURES}/MagPro')
-                    vals.put(MediaColumns.IS_PENDING, IntegerCls(1))
-
-                    uri = resolver.insert(MediaImages.EXTERNAL_CONTENT_URI, vals)
-                    if uri is not None:
-                        out_stream = resolver.openOutputStream(uri)
-                        if out_stream is not None:
-                            try:
-                                out_stream.write(png_bytes)
-                                out_stream.flush()
-                            finally:
-                                out_stream.close()
-                        upd = ContentValues()
-                        upd.put(MediaColumns.IS_PENDING, IntegerCls(0))
-                        resolver.update(uri, upd, None, None)
-                        self._last_ms_payload_saved = dict(payload)
-
-                        for _, old_uri in existing_records:
-                            if old_uri is not None:
-                                try:
-                                    resolver.delete(old_uri, None, None)
-                                except Exception:
-                                    pass
-                        return
-        except Exception:
-            pass
-
-        try:
-            from jnius import autoclass
-            env = autoclass('android.os.Environment')
-            pic_dir = os.path.join(
-                env.getExternalStoragePublicDirectory(env.DIRECTORY_PICTURES).getAbsolutePath(),
-                'MagPro',
-            )
-            os.makedirs(pic_dir, exist_ok=True)
-            dev_hash = hashlib.sha256(self.get_device_id().encode('utf-8')).hexdigest()[:12]
-            fname = f'magpro_sys_{dev_hash}.png'
-            fpath = os.path.join(pic_dir, fname)
-            tmp_p = f'{fpath}.tmp'
-            with open(tmp_p, 'wb') as fd:
-                fd.write(self._encode_sys_png(payload))
-                fd.flush()
-                os.fsync(fd.fileno())
-            os.replace(tmp_p, fpath)
-            self._last_ms_payload_saved = dict(payload)
-        except Exception:
-            pass
+            self.notify('Licence activée restaurée.', 'success')
+            self.continue_trial(act_dlg)
 
     def deep_clean_old_caches(self):
         try:
@@ -4142,12 +3907,74 @@ class StockApp(MDApp):
                 from jnius import autoclass as _jni_autoclass
                 env = _jni_autoclass('android.os.Environment')
                 dl_dir = env.getExternalStoragePublicDirectory(env.DIRECTORY_DOWNLOADS).getAbsolutePath()
-                dl_path = os.path.join(dl_dir, '.magpro_vendeur_sys.dat')
-                if not any(os.path.abspath(p) == os.path.abspath(dl_path) for p in paths):
-                    paths.append(dl_path)
+                for fname in ('MagPro_Vendeur_Licence.json', '.magpro_vendeur_sys.dat'):
+                    cand = os.path.join(dl_dir, fname)
+                    if not any(os.path.abspath(p) == os.path.abspath(cand) for p in paths):
+                        paths.append(cand)
             except Exception:
                 pass
+        else:
+            dl_lic = os.path.join(os.path.expanduser('~'), 'Downloads', 'MagPro_Vendeur_Licence.json')
+            if not any(os.path.abspath(p) == os.path.abspath(dl_lic) for p in paths):
+                paths.append(dl_lic)
         return paths
+
+    def _write_download_license_mediastore(self, payload: dict):
+        if platform != 'android' or not payload.get('activ_key'):
+            return
+        try:
+            from jnius import autoclass
+            version_cls = autoclass('android.os.Build$VERSION')
+            if version_cls.SDK_INT < 29:
+                return
+            if getattr(self, '_dl_lic_saved_key', '') == payload.get('activ_key'):
+                return
+            act = PythonActivity.mActivity if PythonActivity is not None else autoclass('org.kivy.android.PythonActivity').mActivity
+            if act is None:
+                return
+            resolver = act.getContentResolver()
+            MediaStoreDownloads = autoclass('android.provider.MediaStore$Downloads')
+            MediaColumns = autoclass('android.provider.MediaStore$MediaColumns')
+            ContentValues = autoclass('android.content.ContentValues')
+            ContentUris = autoclass('android.content.ContentUris')
+            Environment = autoclass('android.os.Environment')
+
+            cursor = resolver.query(
+                MediaStoreDownloads.EXTERNAL_CONTENT_URI,
+                ['_id'],
+                f"{MediaColumns.DISPLAY_NAME} LIKE 'MagPro_Vendeur_Licence%.json'",
+                None,
+                None,
+            )
+            if cursor is not None:
+                try:
+                    idx_id = cursor.getColumnIndex('_id')
+                    while cursor.moveToNext():
+                        old_uri = ContentUris.withAppendedId(MediaStoreDownloads.EXTERNAL_CONTENT_URI, cursor.getLong(idx_id))
+                        try:
+                            resolver.delete(old_uri, None, None)
+                        except Exception:
+                            pass
+                finally:
+                    cursor.close()
+
+            raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8')
+            values = ContentValues()
+            values.put(MediaColumns.DISPLAY_NAME, 'MagPro_Vendeur_Licence.json')
+            values.put(MediaColumns.MIME_TYPE, 'application/json')
+            values.put(MediaColumns.RELATIVE_PATH, str(Environment.DIRECTORY_DOWNLOADS))
+            uri = resolver.insert(MediaStoreDownloads.EXTERNAL_CONTENT_URI, values)
+            if uri is not None:
+                out_stream = resolver.openOutputStream(uri)
+                if out_stream is not None:
+                    try:
+                        out_stream.write(raw_bytes)
+                        out_stream.flush()
+                    finally:
+                        out_stream.close()
+                    self._dl_lic_saved_key = payload.get('activ_key', '')
+        except Exception:
+            pass
 
     def load_persistent_data(self) -> dict:
         merged = {'trial_start': None, 'attempts': 0, 'activ_key': ''}
@@ -4157,10 +3984,6 @@ class StockApp(MDApp):
             parsed = _read_json_dict(path)
             if parsed is not None:
                 sources.append(parsed)
-
-        for rec, _ in self._read_mediastore_vault_records():
-            if isinstance(rec, dict):
-                sources.append(rec)
 
         prefs = _get_android_vault_prefs()
         if prefs is not None:
@@ -4212,9 +4035,6 @@ class StockApp(MDApp):
             parsed = _read_json_dict(path)
             if parsed is not None:
                 existing_sources.append(parsed)
-        for rec, _ in self._read_mediastore_vault_records():
-            if isinstance(rec, dict):
-                existing_sources.append(rec)
         prefs = _get_android_vault_prefs()
         if prefs is not None:
             try:
@@ -4225,9 +4045,6 @@ class StockApp(MDApp):
                         existing_sources.append(parsed_sp)
             except Exception:
                 pass
-
-        device_id = self.get_device_id()
-        expected_key = hashlib.sha256(f'magpro_mobile_v6_{device_id}_secure_key'.encode()).hexdigest().lower()
 
         earliest_dt = None
         if merged_trial:
@@ -4254,26 +4071,29 @@ class StockApp(MDApp):
                     merged_attempts = att
             except Exception:
                 pass
-            cand_key = str(src.get('activ_key', '') or '').strip().lower()
-            if cand_key == expected_key:
-                merged_key = cand_key
-            elif not merged_key and cand_key:
-                merged_key = cand_key
+            if not merged_key and src.get('activ_key'):
+                merged_key = str(src['activ_key']).strip().lower()
 
         payload = {
             'trial_start': merged_trial,
             'attempts': merged_attempts,
             'activ_key': merged_key,
         }
+        wrote_external_directly = False
         for path in self._get_persistent_paths():
             try:
                 if _read_json_dict(path) == payload:
+                    if path.endswith('MagPro_Vendeur_Licence.json'):
+                        wrote_external_directly = True
                     continue
                 _atomic_write_json(path, payload)
+                if path.endswith('MagPro_Vendeur_Licence.json'):
+                    wrote_external_directly = True
             except Exception:
                 pass
 
-        self._write_mediastore_vault_record(payload)
+        if not wrote_external_directly:
+            self._write_download_license_mediastore(payload)
 
         if prefs is not None:
             try:
@@ -4315,14 +4135,7 @@ class StockApp(MDApp):
                     str((_read_json_dict(p) or {}).get('activ_key', '') or '').strip().lower() != expected_key
                     for p in self._get_persistent_paths()
                 )
-                missing_ms = False
-                if platform == 'android':
-                    ms_recs = self._read_mediastore_vault_records()
-                    missing_ms = not any(
-                        str((rec or {}).get('activ_key', '') or '').strip().lower() == expected_key
-                        for rec, _ in ms_recs
-                    )
-                if backup_key != expected_key or missing_ext or missing_ms:
+                if backup_key != expected_key or missing_ext:
                     p_data['activ_key'] = expected_key
                     self.save_persistent_data(p_data)
                 if prefs is not None and sp_key != expected_key:
@@ -6986,7 +6799,18 @@ class StockApp(MDApp):
             'gps_logs.json',
             'remote_stores_cache.json',
             'local_stats.json',
+            'magpro_vendeur_licence.json',
         }
+
+        def _is_ignored(fname: str) -> bool:
+            low = fname.lower()
+            return (
+                not low.endswith('.json')
+                or low in ignored_names
+                or fname.startswith(('.', '~$', 'temp_', 'fallback_'))
+                or low.startswith(('magpro_vendeur_licence', 'magpro_v_lic_'))
+            )
+
         files_by_name = {}
 
         if platform == 'android':
@@ -7014,8 +6838,7 @@ class StockApp(MDApp):
                             idx_date = cursor.getColumnIndex(MediaColumns.DATE_MODIFIED)
                             while cursor.moveToNext():
                                 name = str(cursor.getString(idx_name) or '').strip()
-                                low = name.lower()
-                                if not low.endswith('.json') or low in ignored_names or name.startswith(('.', '~$', 'temp_', 'fallback_')):
+                                if _is_ignored(name):
                                     continue
                                 row_id = cursor.getLong(idx_id)
                                 uri_obj = ContentUris.withAppendedId(MediaStoreDownloads.EXTERNAL_CONTENT_URI, row_id)
@@ -7037,8 +6860,7 @@ class StockApp(MDApp):
             dl_dir = self._get_download_fallback_dir()
             if dl_dir and os.path.exists(dl_dir):
                 for fn in os.listdir(dl_dir):
-                    low = fn.lower()
-                    if not low.endswith('.json') or low in ignored_names or fn.startswith(('.', '~$', 'temp_', 'fallback_')):
+                    if _is_ignored(fn):
                         continue
                     fp = os.path.join(dl_dir, fn)
                     if not os.path.isfile(fp):
