@@ -584,21 +584,305 @@ class FinancialEngine:
 # =================== 4. STOCKAGE LOCAL SÉCURISÉ & FILTRE KALMAN GPS=============================
 
 
-def load_safe_store(data_dir: str, filename: str) -> JsonStore:
-    path = os.path.join(data_dir, filename)
+_STORE_LOCKS = {}
+_STORE_LOCKS_GUARD = threading.Lock()
+_CRITICAL_SETTINGS_KEYS = (
+    'license',
+    'servers_config',
+    'config',
+    'credentials',
+    'printer_config',
+    'gps_config',
+    'screen_config',
+    'print_header',
+    'scanner_config',
+    'last_login',
+)
+
+
+def _get_store_lock(filepath: str) -> threading.RLock:
+    abs_path = os.path.abspath(filepath)
+    with _STORE_LOCKS_GUARD:
+        lock = _STORE_LOCKS.get(abs_path)
+        if lock is None:
+            lock = threading.RLock()
+            _STORE_LOCKS[abs_path] = lock
+        return lock
+
+
+def _atomic_write_json(filepath: str, data: dict, indent=None, sort_keys: bool = False):
+    parent = os.path.dirname(os.path.abspath(filepath))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    payload_str = json.dumps(data, indent=indent, sort_keys=sort_keys, ensure_ascii=False)
+    tmp_path = f'{filepath}.tmp.{os.getpid()}.{threading.get_ident()}'
+    with open(tmp_path, 'w', encoding='utf-8') as fd:
+        fd.write(payload_str)
+        fd.flush()
+        os.fsync(fd.fileno())
+    os.replace(tmp_path, filepath)
+
+
+def _read_json_dict(filepath: str):
+    if not filepath or not os.path.exists(filepath):
+        return None
     try:
-        return JsonStore(path)
+        if os.path.getsize(filepath) <= 0:
+            return None
+        with open(filepath, 'r', encoding='utf-8') as fd:
+            parsed = json.load(fd)
+        return parsed if isinstance(parsed, dict) else None
     except Exception:
+        return None
+
+
+def _get_android_vault_prefs():
+    if platform != 'android':
+        return None
+    try:
+        act = PythonActivity.mActivity if PythonActivity is not None else None
+        if act is None:
+            from jnius import autoclass as _jni_autoclass
+            act = _jni_autoclass('org.kivy.android.PythonActivity').mActivity
+        if act is None:
+            return None
+        return act.getSharedPreferences('magpro_vendeur_vault', 0)
+    except Exception:
+        return None
+
+
+def _read_critical_vault(data_dir: str) -> dict:
+    vault = {}
+    prefs = _get_android_vault_prefs()
+    if prefs is not None:
         try:
-            if os.path.exists(path):
-                os.remove(path)
+            raw_sp = prefs.getString('critical_settings_json', '')
+            if raw_sp:
+                parsed_sp = json.loads(str(raw_sp))
+                if isinstance(parsed_sp, dict):
+                    for k in _CRITICAL_SETTINGS_KEYS:
+                        if k in parsed_sp:
+                            vault[k] = parsed_sp[k]
         except Exception:
             pass
+
+    vault_path = os.path.join(data_dir, 'app_settings_vault.json')
+    for cand in (vault_path, f'{vault_path}.bak'):
+        parsed_file = _read_json_dict(cand)
+        if parsed_file is not None:
+            for k in _CRITICAL_SETTINGS_KEYS:
+                if k in parsed_file:
+                    vault[k] = parsed_file[k]
+            break
+    return vault
+
+
+def _write_critical_vault(data_dir: str, store_data: dict):
+    snapshot = {}
+    for k in _CRITICAL_SETTINGS_KEYS:
+        if k in store_data:
+            snapshot[k] = store_data[k]
+
+    vault_path = os.path.join(data_dir, 'app_settings_vault.json')
+    existing = _read_json_dict(vault_path)
+    if existing != snapshot:
         try:
-            return JsonStore(path)
+            _atomic_write_json(vault_path, snapshot)
+            _atomic_write_json(f'{vault_path}.bak', snapshot)
         except Exception:
-            import tempfile
-            return JsonStore(os.path.join(tempfile.gettempdir(), f'fallback_{filename}'))
+            pass
+
+    prefs = _get_android_vault_prefs()
+    if prefs is not None:
+        try:
+            serialized = json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
+            cur_sp = str(prefs.getString('critical_settings_json', '') or '')
+            if cur_sp != serialized:
+                editor = prefs.edit()
+                editor.putString('critical_settings_json', serialized)
+                editor.commit()
+        except Exception:
+            pass
+
+
+class SafeJsonStore(JsonStore):
+    def __init__(self, filename, indent=None, sort_keys=False, **kwargs):
+        self._lock = _get_store_lock(filename)
+        self._is_app_settings = os.path.basename(filename) == 'app_settings.json'
+        self._data_dir = os.path.dirname(os.path.abspath(filename))
+        super().__init__(filename, indent=indent, sort_keys=sort_keys, **kwargs)
+
+    def store_load(self):
+        with self._lock:
+            bak_path = f'{self.filename}.bak'
+            loaded_data = None
+            recovered_from_backup = False
+
+            primary_data = _read_json_dict(self.filename)
+            if primary_data is not None:
+                loaded_data = primary_data
+            else:
+                bak_data = _read_json_dict(bak_path)
+                if bak_data is not None:
+                    loaded_data = bak_data
+                    recovered_from_backup = True
+                else:
+                    parent_dir = os.path.dirname(os.path.abspath(self.filename))
+                    base_name = os.path.basename(self.filename)
+                    if os.path.isdir(parent_dir):
+                        tmp_candidates = [
+                            os.path.join(parent_dir, f)
+                            for f in os.listdir(parent_dir)
+                            if f.startswith(f'{base_name}.tmp')
+                        ]
+                        tmp_candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+                        for tmp_c in tmp_candidates:
+                            tmp_data = _read_json_dict(tmp_c)
+                            if tmp_data is not None:
+                                loaded_data = tmp_data
+                                recovered_from_backup = True
+                                break
+
+            if loaded_data is None:
+                if os.path.exists(self.filename):
+                    try:
+                        if os.path.getsize(self.filename) > 0:
+                            corrupt_copy = f'{self.filename}.corrupt'
+                            if not os.path.exists(corrupt_copy):
+                                os.replace(self.filename, corrupt_copy)
+                    except Exception:
+                        pass
+                loaded_data = {}
+
+            self._data = loaded_data
+            self._is_changed = False
+
+            if recovered_from_backup:
+                try:
+                    _atomic_write_json(self.filename, self._data, indent=self.indent, sort_keys=self.sort_keys)
+                except Exception:
+                    pass
+            elif self._data and _read_json_dict(bak_path) is None:
+                try:
+                    _atomic_write_json(bak_path, self._data, indent=self.indent, sort_keys=self.sort_keys)
+                except Exception:
+                    pass
+
+            if self._is_app_settings:
+                vault_data = _read_critical_vault(self._data_dir)
+                restored_any = False
+                for k, v in vault_data.items():
+                    if k not in self._data or not self._data[k]:
+                        self._data[k] = v
+                        restored_any = True
+                if restored_any:
+                    try:
+                        _atomic_write_json(self.filename, self._data, indent=self.indent, sort_keys=self.sort_keys)
+                        _atomic_write_json(bak_path, self._data, indent=self.indent, sort_keys=self.sort_keys)
+                    except Exception:
+                        pass
+                if self._data:
+                    _write_critical_vault(self._data_dir, self._data)
+
+    def store_sync(self):
+        with self._lock:
+            if not self._is_changed:
+                return
+            data_snapshot = json.loads(json.dumps(self._data, ensure_ascii=False))
+            _atomic_write_json(self.filename, data_snapshot, indent=self.indent, sort_keys=self.sort_keys)
+            bak_path = f'{self.filename}.bak'
+            if not (self._is_app_settings and not data_snapshot and _read_json_dict(bak_path) is not None):
+                try:
+                    _atomic_write_json(bak_path, data_snapshot, indent=self.indent, sort_keys=self.sort_keys)
+                except Exception:
+                    pass
+            if self._is_app_settings:
+                _write_critical_vault(self._data_dir, data_snapshot)
+            self._is_changed = False
+
+    def store_exists(self, key):
+        with self._lock:
+            return key in self._data
+
+    def store_get(self, key):
+        with self._lock:
+            val = self._data[key]
+            return dict(val) if isinstance(val, dict) else val
+
+    def store_put(self, key, values):
+        with self._lock:
+            self._data[key] = values
+            self._is_changed = True
+            return True
+
+    def store_delete(self, key):
+        with self._lock:
+            if key in self._data:
+                del self._data[key]
+                self._is_changed = True
+                return True
+            return False
+
+    def store_keys(self):
+        with self._lock:
+            return list(self._data.keys())
+
+    def store_find(self, filters):
+        with self._lock:
+            return list(super().store_find(filters))
+
+    def store_count(self):
+        with self._lock:
+            return len(self._data)
+
+    def store_clear(self):
+        with self._lock:
+            self._data = {}
+            self._is_changed = True
+
+    def exists(self, key):
+        with self._lock:
+            return super().exists(key)
+
+    def get(self, key):
+        with self._lock:
+            return self.store_get(key)
+
+    def put(self, key, **values):
+        with self._lock:
+            return super().put(key, **values)
+
+    def delete(self, key):
+        with self._lock:
+            return super().delete(key)
+
+    def keys(self):
+        with self._lock:
+            return self.store_keys()
+
+    def find(self, **filters):
+        with self._lock:
+            return list(super().find(**filters))
+
+    def count(self):
+        with self._lock:
+            return super().count()
+
+    def clear(self):
+        with self._lock:
+            return super().clear()
+
+
+def load_safe_store(data_dir: str, filename: str) -> JsonStore:
+    os.makedirs(data_dir, exist_ok=True)
+    path = os.path.join(data_dir, filename)
+    try:
+        return SafeJsonStore(path)
+    except Exception:
+        import tempfile
+        fallback_dir = os.path.join(tempfile.gettempdir(), 'magpro_fallback_stores')
+        os.makedirs(fallback_dir, exist_ok=True)
+        return SafeJsonStore(os.path.join(fallback_dir, filename))
 
 
 class KalmanLatLon:
@@ -3215,6 +3499,7 @@ class StockApp(MDApp):
             self.theme_cls.font_styles[style_key] = spec
 
         self.data_dir = self.user_data_dir
+        os.makedirs(self.data_dir, exist_ok=True)
         self.deep_clean_old_caches()
 
         self.offline_store = load_safe_store(self.data_dir, 'stock_pending_orders.json')
@@ -3315,8 +3600,9 @@ class StockApp(MDApp):
         Window.bind(on_keyboard=self.on_keyboard)
         self.image_cache_dir = os.path.join(self.user_data_dir, 'img_cache')
         os.makedirs(self.image_cache_dir, exist_ok=True)
+        waiting_storage_perm = False
         if platform == 'android':
-            self.request_android_permissions()
+            waiting_storage_perm = self.request_android_permissions()
             try:
                 self.tone_gen = ToneGenerator(3, 100)
             except Exception:
@@ -3326,7 +3612,7 @@ class StockApp(MDApp):
         if self.store.exists('screen_config'):
             keep_on = self.store.get('screen_config').get('keep_on', True)
         Clock.schedule_once(lambda dt: self.set_screen_keep_alive(keep_on), 1)
-        Clock.schedule_once(self._deferred_start, 0.5)
+        Clock.schedule_once(self._deferred_start, 3.0 if waiting_storage_perm else 0.5)
 
     def _patch_kivy_async_image(self):
         try:
@@ -3404,12 +3690,16 @@ class StockApp(MDApp):
             self.set_screen_keep_alive(keep_on)
             self.start_gps_service()
             self.sync_gps_data()
+            Clock.schedule_once(lambda dt: self._recheck_license_after_permissions(), 0.2)
         return True
 
     def on_stop(self):
         self.stop_gps_service()
 
     def _deferred_start(self, dt):
+        if getattr(self, '_deferred_started', False):
+            return
+        self._deferred_started = True
         status, days_left = self.check_license_validity()
         if status in ('EXPIRED', 'TAMPERED'):
             self.show_activation_dialog(trial_expired=True)
@@ -3450,8 +3740,10 @@ class StockApp(MDApp):
 
     def request_android_permissions(self):
         if platform != 'android':
-            return
+            return False
         try:
+            from android.permissions import Permission, check_permission, request_permissions
+
             version_cls = autoclass('android.os.Build$VERSION')
             perms = [
                 Permission.BLUETOOTH,
@@ -3461,16 +3753,41 @@ class StockApp(MDApp):
                 Permission.INTERNET,
                 Permission.CAMERA,
             ]
+            waiting_storage = False
             if version_cls.SDK_INT <= 32:
                 perms.extend([Permission.READ_EXTERNAL_STORAGE, Permission.WRITE_EXTERNAL_STORAGE])
+                if not (
+                    check_permission(Permission.READ_EXTERNAL_STORAGE)
+                    and check_permission(Permission.WRITE_EXTERNAL_STORAGE)
+                ):
+                    waiting_storage = True
             if version_cls.SDK_INT >= 31:
                 perms.extend([
                     'android.permission.BLUETOOTH_CONNECT',
                     'android.permission.BLUETOOTH_SCAN',
                 ])
-            request_permissions(perms, lambda p, r: None)
+            request_permissions(perms, self._on_android_permissions_result)
+            return waiting_storage
         except Exception:
-            pass
+            return False
+
+    def _on_android_permissions_result(self, permissions, grants):
+        Clock.schedule_once(lambda dt: self._on_permissions_main_thread(), 0.05)
+
+    def _on_permissions_main_thread(self):
+        if not getattr(self, '_deferred_started', False):
+            self._deferred_start(0)
+        else:
+            self._recheck_license_after_permissions()
+
+    def _recheck_license_after_permissions(self):
+        act_dlg = getattr(self, 'activation_dialog_ref', None)
+        if not act_dlg or not act_dlg.parent:
+            return
+        status, _ = self.check_license_validity()
+        if status == 'ACTIVATED':
+            self.notify('Licence activée restaurée.', 'success')
+            self.continue_trial(act_dlg)
 
     def deep_clean_old_caches(self):
         try:
@@ -3524,8 +3841,14 @@ class StockApp(MDApp):
     def get_device_id(self) -> str:
         if platform == 'android':
             try:
-                resolver = PythonActivity.mActivity.getContentResolver()
-                secure = autoclass('android.provider.Settings$Secure')
+                act = PythonActivity.mActivity if PythonActivity is not None else None
+                if act is None:
+                    from jnius import autoclass as _jni_autoclass
+                    act = _jni_autoclass('org.kivy.android.PythonActivity').mActivity
+                    secure = _jni_autoclass('android.provider.Settings$Secure')
+                else:
+                    secure = autoclass('android.provider.Settings$Secure')
+                resolver = act.getContentResolver()
                 android_id = secure.getString(resolver, secure.ANDROID_ID)
                 return str(android_id) if android_id else 'ANDROID_UNKNOWN'
             except Exception:
@@ -3544,35 +3867,183 @@ class StockApp(MDApp):
                 return os.path.join(self.user_data_dir, '.magpro_vendeur_sys.dat')
         return os.path.join(os.path.expanduser('~'), '.magpro_vendeur_sys.dat')
 
-    def load_persistent_data(self) -> dict:
-        path = self._get_hidden_sys_file()
-        if os.path.exists(path):
+    def _get_persistent_paths(self) -> list:
+        paths = []
+        internal_path = os.path.join(self.user_data_dir, '.magpro_vendeur_sys.dat')
+        paths.append(internal_path)
+        ext_path = self._get_hidden_sys_file()
+        if ext_path and os.path.abspath(ext_path) != os.path.abspath(internal_path):
+            paths.append(ext_path)
+        if platform == 'android':
             try:
-                with open(path, 'r', encoding='utf-8') as f:
-                    return json.load(f)
+                from jnius import autoclass as _jni_autoclass
+                env = _jni_autoclass('android.os.Environment')
+                dl_dir = env.getExternalStoragePublicDirectory(env.DIRECTORY_DOWNLOADS).getAbsolutePath()
+                dl_path = os.path.join(dl_dir, '.magpro_vendeur_sys.dat')
+                if not any(os.path.abspath(p) == os.path.abspath(dl_path) for p in paths):
+                    paths.append(dl_path)
             except Exception:
                 pass
-        return {'trial_start': None, 'attempts': 0}
+        return paths
+
+    def load_persistent_data(self) -> dict:
+        merged = {'trial_start': None, 'attempts': 0, 'activ_key': ''}
+        sources = []
+
+        for path in self._get_persistent_paths():
+            parsed = _read_json_dict(path)
+            if parsed is not None:
+                sources.append(parsed)
+
+        prefs = _get_android_vault_prefs()
+        if prefs is not None:
+            try:
+                raw_sp = prefs.getString('sys_data_json', '')
+                if raw_sp:
+                    parsed_sp = json.loads(str(raw_sp))
+                    if isinstance(parsed_sp, dict):
+                        sources.append(parsed_sp)
+            except Exception:
+                pass
+
+        earliest_dt = None
+        for src in sources:
+            ts_raw = src.get('trial_start')
+            if ts_raw:
+                try:
+                    dt_obj = datetime.strptime(str(ts_raw).strip()[:19], '%Y-%m-%d %H:%M:%S')
+                    if earliest_dt is None or dt_obj < earliest_dt:
+                        earliest_dt = dt_obj
+                        merged['trial_start'] = dt_obj.strftime('%Y-%m-%d %H:%M:%S')
+                except Exception:
+                    if not merged['trial_start']:
+                        merged['trial_start'] = ts_raw
+            try:
+                att = int(src.get('attempts', 0) or 0)
+                if att > merged['attempts']:
+                    merged['attempts'] = att
+            except Exception:
+                pass
+            if src.get('activ_key') and not merged['activ_key']:
+                merged['activ_key'] = str(src['activ_key']).strip().lower()
+
+        return merged
 
     def save_persistent_data(self, data: dict):
-        path = self._get_hidden_sys_file()
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, 'w', encoding='utf-8') as f:
-                json.dump(data, f)
-        except Exception:
-            pass
+        merged_trial = data.get('trial_start')
+        merged_attempts = int(data.get('attempts', 0) or 0)
+        merged_key = str(data.get('activ_key', '') or '').strip().lower()
+
+        existing_sources = []
+        for path in self._get_persistent_paths():
+            parsed = _read_json_dict(path)
+            if parsed is not None:
+                existing_sources.append(parsed)
+        prefs = _get_android_vault_prefs()
+        if prefs is not None:
+            try:
+                raw_sp = prefs.getString('sys_data_json', '')
+                if raw_sp:
+                    parsed_sp = json.loads(str(raw_sp))
+                    if isinstance(parsed_sp, dict):
+                        existing_sources.append(parsed_sp)
+            except Exception:
+                pass
+
+        earliest_dt = None
+        if merged_trial:
+            try:
+                earliest_dt = datetime.strptime(str(merged_trial).strip()[:19], '%Y-%m-%d %H:%M:%S')
+                merged_trial = earliest_dt.strftime('%Y-%m-%d %H:%M:%S')
+            except Exception:
+                pass
+
+        for src in existing_sources:
+            ts_raw = src.get('trial_start')
+            if ts_raw:
+                try:
+                    dt_obj = datetime.strptime(str(ts_raw).strip()[:19], '%Y-%m-%d %H:%M:%S')
+                    if earliest_dt is None or dt_obj < earliest_dt:
+                        earliest_dt = dt_obj
+                        merged_trial = dt_obj.strftime('%Y-%m-%d %H:%M:%S')
+                except Exception:
+                    if not merged_trial:
+                        merged_trial = ts_raw
+            try:
+                att = int(src.get('attempts', 0) or 0)
+                if att > merged_attempts:
+                    merged_attempts = att
+            except Exception:
+                pass
+            if not merged_key and src.get('activ_key'):
+                merged_key = str(src['activ_key']).strip().lower()
+
+        payload = {
+            'trial_start': merged_trial,
+            'attempts': merged_attempts,
+            'activ_key': merged_key,
+        }
+        for path in self._get_persistent_paths():
+            try:
+                if _read_json_dict(path) == payload:
+                    continue
+                _atomic_write_json(path, payload)
+            except Exception:
+                pass
+
+        if prefs is not None:
+            try:
+                serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+                cur_sp = str(prefs.getString('sys_data_json', '') or '')
+                if cur_sp != serialized:
+                    editor = prefs.edit()
+                    editor.putString('sys_data_json', serialized)
+                    editor.commit()
+            except Exception:
+                pass
 
     def check_license_validity(self) -> tuple:
         try:
-            stored_key = self.store.get('license').get('activ_key') if self.store.exists('license') else None
             device_id = self.get_device_id()
-            expected_key = hashlib.sha256(f'magpro_mobile_v6_{device_id}_secure_key'.encode()).hexdigest()
-            if stored_key and stored_key == expected_key:
+            expected_key = hashlib.sha256(f'magpro_mobile_v6_{device_id}_secure_key'.encode()).hexdigest().lower()
+
+            stored_key = ''
+            if self.store and self.store.exists('license'):
+                lic_obj = self.store.get('license')
+                if isinstance(lic_obj, dict):
+                    stored_key = str(lic_obj.get('activ_key', '') or '').strip().lower()
+
+            p_data = self.load_persistent_data()
+            backup_key = str(p_data.get('activ_key', '') or '').strip().lower()
+
+            sp_key = ''
+            prefs = _get_android_vault_prefs()
+            if prefs is not None:
+                try:
+                    sp_key = str(prefs.getString('license_activ_key', '') or '').strip().lower()
+                except Exception:
+                    sp_key = ''
+
+            if expected_key in (stored_key, backup_key, sp_key):
+                if stored_key != expected_key and self.store:
+                    self.store.put('license', activ_key=expected_key)
+                missing_ext = any(
+                    str((_read_json_dict(p) or {}).get('activ_key', '') or '').strip().lower() != expected_key
+                    for p in self._get_persistent_paths()
+                )
+                if backup_key != expected_key or missing_ext:
+                    p_data['activ_key'] = expected_key
+                    self.save_persistent_data(p_data)
+                if prefs is not None and sp_key != expected_key:
+                    try:
+                        editor = prefs.edit()
+                        editor.putString('license_activ_key', expected_key)
+                        editor.commit()
+                    except Exception:
+                        pass
                 return 'ACTIVATED', 0
 
             now = datetime.now()
-            p_data = self.load_persistent_data()
             install_date_str = p_data.get('trial_start')
             if not install_date_str:
                 install_date_str = now.strftime('%Y-%m-%d %H:%M:%S')
@@ -3594,14 +4065,26 @@ class StockApp(MDApp):
 
     def validate_activation(self, key_input: str, dialog_ref):
         device_id = self.get_device_id()
-        expected_key = hashlib.sha256(f'magpro_mobile_v6_{device_id}_secure_key'.encode()).hexdigest()
+        expected_key = hashlib.sha256(f'magpro_mobile_v6_{device_id}_secure_key'.encode()).hexdigest().lower()
         if str(key_input or '').strip().lower() == expected_key:
             self.store.put('license', activ_key=expected_key)
+            p_data = self.load_persistent_data()
+            p_data['activ_key'] = expected_key
+            self.save_persistent_data(p_data)
+            prefs = _get_android_vault_prefs()
+            if prefs is not None:
+                try:
+                    editor = prefs.edit()
+                    editor.putString('license_activ_key', expected_key)
+                    editor.commit()
+                except Exception:
+                    pass
             self.notify('Activation réussie ! Bienvenue.', 'success')
             if dialog_ref:
                 dialog_ref.dismiss()
             self.activation_dialog_ref = None
             self._activation_trial_expired = False
+            self._deferred_started = False
             Clock.schedule_once(self._deferred_start, 0.5)
         else:
             self.notify('Clé invalide. Veuillez vérifier.', 'error')
@@ -4051,15 +4534,17 @@ class StockApp(MDApp):
         self.external_server_ip = active_srv.get('ext_ip', '')
         self.active_server_ip = self.local_server_ip
         is_seller = self.is_seller_mode
-        if self.store.exists('config'):
-            is_seller = self.store.get('config').get('seller_mode', is_seller)
-        self.store.put(
-            'config',
-            ip=self.local_server_ip,
-            ext_ip=self.external_server_ip,
-            seller_mode=is_seller,
-            server_pin=active_srv.get('pin', ''),
-        )
+        existing_conf = self.store.get('config') if self.store.exists('config') else None
+        if existing_conf:
+            is_seller = existing_conf.get('seller_mode', is_seller)
+        new_conf = {
+            'ip': self.local_server_ip,
+            'ext_ip': self.external_server_ip,
+            'seller_mode': is_seller,
+            'server_pin': active_srv.get('pin', ''),
+        }
+        if existing_conf != new_conf:
+            self.store.put('config', **new_conf)
         self._working_ping_url = None
         self._ping_generation = getattr(self, '_ping_generation', 0) + 1
 
@@ -4543,16 +5028,18 @@ class StockApp(MDApp):
             self.show_default_product = show_def
             self.maps_enabled = bool(res.get('maps_enabled', False))
             self.promotions_enabled = bool(res.get('promotions_enabled', False))
-            self.store.put(
-                'print_header',
-                name=res.get('name', 'MagPro Store'),
-                address=res.get('address', ''),
-                phone=res.get('phone', ''),
-                allow_negative_stock=allow_neg,
-                show_default_product=show_def,
-                maps_enabled=self.maps_enabled,
-                promotions_enabled=self.promotions_enabled,
-            )
+            new_header = {
+                'name': res.get('name', 'MagPro Store'),
+                'address': res.get('address', ''),
+                'phone': res.get('phone', ''),
+                'allow_negative_stock': allow_neg,
+                'show_default_product': show_def,
+                'maps_enabled': self.maps_enabled,
+                'promotions_enabled': self.promotions_enabled,
+            }
+            old_header = self.store.get('print_header') if self.store.exists('print_header') else None
+            if old_header != new_header:
+                self.store.put('print_header', **new_header)
             if old_show_def != show_def and getattr(self, 'sm', None) and self.sm.current == 'products':
                 if show_def and not any(ServerProtocol.is_default_product(p) for p in (self.all_products_raw or [])):
                     cat_param = self.selected_family_filter if getattr(self, 'selected_family_filter', FAM_ALL) not in ('Tout', FAM_ALL) else ''
@@ -6062,6 +6549,28 @@ class StockApp(MDApp):
         _add_checkbox_row(gps_card, "Garder l'écran allumé (Requis pour GPS)", screen_keep_on, lambda inst, val: self.set_screen_keep_alive(val))
         content.add_widget(gps_card)
 
+        backup_card = _make_section_card()
+        _add_card_header(backup_card, 'backup-restore', 'SAUVEGARDE & RESTAURATION')
+        _add_action_row(
+            backup_card,
+            'Sauvegarder les paramètres',
+            'Exporter tout sauf la licence',
+            'content-save-outline',
+            (0.04, 0.58, 0.25, 1),
+            (0.93, 0.99, 0.95, 1),
+            lambda x: self.export_app_settings(),
+        )
+        _add_action_row(
+            backup_card,
+            'Restaurer les paramètres',
+            'Importer depuis un fichier',
+            'restore',
+            (0.09, 0.44, 0.84, 1),
+            (0.94, 0.97, 1, 1),
+            lambda x: self.import_app_settings(),
+        )
+        content.add_widget(backup_card)
+
         about_card = _make_section_card()
         _add_card_header(about_card, 'information-outline', 'À PROPOS')
         about_row = MDBoxLayout(orientation='horizontal', spacing=dp(10), size_hint_y=None, adaptive_height=True, padding=[dp(4), dp(2), dp(4), dp(2)])
@@ -6109,6 +6618,794 @@ class StockApp(MDApp):
         )
         self._fit_dialog(self.dialog)
         self.dialog.open()
+
+    _BACKUP_SETTINGS_KEYS = (
+        'servers_config',
+        'config',
+        'credentials',
+        'last_login',
+        'printer_config',
+        'gps_config',
+        'screen_config',
+        'print_header',
+        'scanner_config',
+    )
+
+    def export_app_settings(self):
+        try:
+            settings_data = {}
+            for key in self._BACKUP_SETTINGS_KEYS:
+                if key == 'license':
+                    continue
+                if self.store and self.store.exists(key):
+                    val = self.store.get(key)
+                    if isinstance(val, dict):
+                        cleaned = {k: v for k, v in val.items() if k != 'activ_key'}
+                        settings_data[key] = cleaned
+
+            backup_payload = {
+                'app': APP_NAME,
+                'version': APP_VERSION,
+                'exported_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                'includes_license': False,
+                'settings': settings_data,
+            }
+            raw_bytes = json.dumps(backup_payload, indent=2, ensure_ascii=False).encode('utf-8')
+            fname = f"MagPro_Vendeur_Config_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+            saved_path, saved_uri = self._save_bytes_to_downloads(fname, raw_bytes, 'application/json')
+            self.notify('Sauvegarde réussie', 'success')
+
+            if getattr(self, 'cat_dialog', None):
+                try:
+                    self.cat_dialog.dismiss()
+                except Exception:
+                    pass
+
+            content = MDBoxLayout(orientation='vertical', size_hint_y=None, adaptive_height=True, spacing=dp(14), padding=[0, dp(4), 0, dp(2)])
+            badge = self._ui_icon_pill('content-save-check-outline', (0.90, 0.98, 0.92, 1), (0.04, 0.62, 0.25, 1), size_dp=56, radius=28, icon_size='28sp')
+            badge.pos_hint = {'center_x': 0.5}
+            content.add_widget(badge)
+            content.add_widget(MDLabel(text='Sauvegarde réussie', halign='center', font_style='H6', bold=True, theme_text_color='Custom', text_color=(0.04, 0.58, 0.22, 1), size_hint_y=None, height=dp(30)))
+
+            btns = MDBoxLayout(orientation='horizontal', spacing=dp(8), size_hint=(1, None), height=dp(48))
+            btns.add_widget(self._ui_card_btn('FERMER', (0.92, 0.93, 0.95, 1), text_color=(0.35, 0.35, 0.4, 1), size_hint_x=0.42, on_release=lambda *a: self.cat_dialog.dismiss() if getattr(self, 'cat_dialog', None) else None))
+            btns.add_widget(
+                self._ui_card_btn(
+                    'PARTAGER',
+                    (0.0, 0.55, 0.62, 1),
+                    icon='share-variant',
+                    size_hint_x=0.58,
+                    elevation=1,
+                    on_release=lambda *a: self._share_or_open_exported_file(saved_path, saved_uri, 'application/json', action='share'),
+                )
+            )
+            content.add_widget(btns)
+
+            self.cat_dialog = MDDialog(title='', type='custom', content_cls=content, size_hint=(0.88, None), radius=[20, 20, 20, 20], buttons=[])
+            self.cat_dialog.open()
+        except Exception as exc:
+            self.notify(f'Erreur sauvegarde : {exc}', 'error')
+
+    def _list_backup_config_files(self) -> list:
+        ignored_names = {
+            'app_settings.json',
+            'app_settings_vault.json',
+            'stock_pending_orders.json',
+            'stock_cache.json',
+            'gps_logs.json',
+            'remote_stores_cache.json',
+            'local_stats.json',
+        }
+        files_by_name = {}
+
+        if platform == 'android':
+            try:
+                from jnius import autoclass
+                version_cls = autoclass('android.os.Build$VERSION')
+                if version_cls.SDK_INT >= 29 and PythonActivity is not None:
+                    MediaStoreDownloads = autoclass('android.provider.MediaStore$Downloads')
+                    MediaColumns = autoclass('android.provider.MediaStore$MediaColumns')
+                    ContentUris = autoclass('android.content.ContentUris')
+                    resolver = PythonActivity.mActivity.getContentResolver()
+                    proj = ['_id', MediaColumns.DISPLAY_NAME, MediaColumns.SIZE, MediaColumns.DATE_MODIFIED]
+                    cursor = resolver.query(
+                        MediaStoreDownloads.EXTERNAL_CONTENT_URI,
+                        proj,
+                        None,
+                        None,
+                        f'{MediaColumns.DATE_MODIFIED} DESC',
+                    )
+                    if cursor is not None:
+                        try:
+                            idx_id = cursor.getColumnIndex('_id')
+                            idx_name = cursor.getColumnIndex(MediaColumns.DISPLAY_NAME)
+                            idx_size = cursor.getColumnIndex(MediaColumns.SIZE)
+                            idx_date = cursor.getColumnIndex(MediaColumns.DATE_MODIFIED)
+                            while cursor.moveToNext():
+                                name = str(cursor.getString(idx_name) or '').strip()
+                                low = name.lower()
+                                if not low.endswith('.json') or low in ignored_names or name.startswith(('.', '~$', 'temp_', 'fallback_')):
+                                    continue
+                                row_id = cursor.getLong(idx_id)
+                                uri_obj = ContentUris.withAppendedId(MediaStoreDownloads.EXTERNAL_CONTENT_URI, row_id)
+                                sz = int(cursor.getLong(idx_size) or 0) if idx_size >= 0 else 0
+                                mtime = float(cursor.getLong(idx_date) or 0) if idx_date >= 0 else 0.0
+                                files_by_name[name] = {
+                                    'name': name,
+                                    'path': f'Download/{name}',
+                                    'uri': uri_obj,
+                                    'mtime': mtime,
+                                    'size': sz,
+                                }
+                        finally:
+                            cursor.close()
+            except Exception:
+                pass
+
+        try:
+            dl_dir = self._get_download_fallback_dir()
+            if dl_dir and os.path.exists(dl_dir):
+                for fn in os.listdir(dl_dir):
+                    low = fn.lower()
+                    if not low.endswith('.json') or low in ignored_names or fn.startswith(('.', '~$', 'temp_', 'fallback_')):
+                        continue
+                    fp = os.path.join(dl_dir, fn)
+                    if not os.path.isfile(fp):
+                        continue
+                    if fn not in files_by_name:
+                        files_by_name[fn] = {
+                            'name': fn,
+                            'path': fp,
+                            'uri': None,
+                            'mtime': os.path.getmtime(fp),
+                            'size': os.path.getsize(fp),
+                        }
+        except Exception:
+            pass
+
+        items = list(files_by_name.values())
+        items.sort(
+            key=lambda it: (
+                0 if it['name'].lower().startswith('magpro_vendeur_config_') else (1 if it['name'].lower().startswith('magpro_') else 2),
+                -it['mtime'],
+            )
+        )
+        return items
+
+    def import_app_settings(self):
+        if getattr(self, '_is_restoring_settings', False):
+            return
+        if getattr(self, 'filter_dialog', None):
+            try:
+                self.filter_dialog.dismiss()
+            except Exception:
+                pass
+            self.filter_dialog = None
+
+        backup_files = self._list_backup_config_files()
+
+        def _fmt_size(sz: int) -> str:
+            if sz < 1024:
+                return f'{sz} o'
+            if sz < 1024 * 1024:
+                return f'{sz / 1024:.1f} Ko'
+            return f'{sz / (1024 * 1024):.2f} Mo'
+
+        content = MDBoxLayout(
+            orientation='vertical',
+            spacing=dp(10),
+            size_hint_y=None,
+            height=min(dp(560), Window.height * 0.80),
+            padding=[0, dp(2), 0, 0],
+        )
+
+        dir_card = MDCard(
+            orientation='horizontal',
+            size_hint=(1, None),
+            height=dp(42),
+            radius=[10],
+            elevation=0,
+            md_bg_color=(0.94, 0.97, 1, 1),
+            line_color=(0.80, 0.88, 0.97, 1),
+            line_width=1,
+            padding=[dp(10), 0],
+            spacing=dp(8),
+        )
+        dir_card.add_widget(
+            MDIcon(
+                icon='folder-clock-outline',
+                theme_text_color='Custom',
+                text_color=(0.09, 0.44, 0.84, 1),
+                font_size='20sp',
+                size_hint=(None, None),
+                size=(dp(22), dp(22)),
+                pos_hint={'center_y': 0.5},
+            )
+        )
+        dir_card.add_widget(
+            MDLabel(
+                text=f'Dossier : Téléchargements ({len(backup_files)})',
+                font_style='Caption',
+                bold=True,
+                theme_text_color='Custom',
+                text_color=(0.08, 0.35, 0.72, 1),
+                shorten=True,
+                valign='middle',
+                pos_hint={'center_y': 0.5},
+            )
+        )
+        content.add_widget(dir_card)
+
+        scroll = MDScrollView(size_hint_y=1, bar_width=dp(3))
+        lst = MDBoxLayout(orientation='vertical', adaptive_height=True, spacing=dp(8), padding=[0, dp(2), dp(2), dp(4)])
+
+        if not backup_files:
+            empty_card = MDCard(
+                orientation='vertical',
+                size_hint=(1, None),
+                height=dp(150),
+                radius=[14],
+                elevation=0,
+                md_bg_color=(0.97, 0.98, 0.99, 1),
+                line_color=(0.88, 0.90, 0.94, 1),
+                line_width=1,
+                padding=dp(16),
+                spacing=dp(8),
+            )
+            empty_card.add_widget(MDBoxLayout())
+            empty_card.add_widget(MDIcon(icon='archive-off-outline', theme_text_color='Hint', font_size='38sp', halign='center', pos_hint={'center_x': 0.5}))
+            empty_card.add_widget(MDLabel(text='Aucune sauvegarde trouvée dans Téléchargements.', halign='center', font_style='Subtitle2', bold=True, theme_text_color='Secondary', adaptive_height=True))
+            empty_card.add_widget(MDBoxLayout())
+            lst.add_widget(empty_card)
+        else:
+            for it in backup_files:
+                disp_name = os.path.splitext(it['name'])[0]
+                dt_str = datetime.fromtimestamp(it['mtime']).strftime('%d/%m/%Y %H:%M') if it['mtime'] > 0 else ''
+                sub_txt = f"{dt_str}  •  {_fmt_size(it['size'])}" if dt_str else _fmt_size(it['size'])
+
+                card = MDCard(
+                    orientation='horizontal',
+                    size_hint=(1, None),
+                    height=dp(66),
+                    radius=[12],
+                    elevation=0,
+                    md_bg_color=(1, 1, 1, 1),
+                    line_color=(0.88, 0.90, 0.94, 1),
+                    line_width=1,
+                    padding=[dp(10), dp(8)],
+                    spacing=dp(10),
+                    ripple_behavior=True,
+                    on_release=lambda x, f=it: self._select_backup_item_for_restore(f),
+                )
+                card.add_widget(
+                    self._ui_icon_pill(
+                        'file-cog-outline',
+                        (0.90, 0.95, 1, 1),
+                        (0.09, 0.44, 0.84, 1),
+                        size_dp=42,
+                        radius=11,
+                        icon_size='22sp',
+                    )
+                )
+                info = MDBoxLayout(orientation='vertical', size_hint_x=1, adaptive_height=True, spacing=dp(2), pos_hint={'center_y': 0.5})
+                info.add_widget(
+                    MDLabel(
+                        text=disp_name,
+                        font_style='Subtitle2',
+                        bold=True,
+                        theme_text_color='Primary',
+                        shorten=True,
+                        shorten_from='center',
+                        adaptive_height=True,
+                    )
+                )
+                info.add_widget(
+                    MDLabel(
+                        text=sub_txt,
+                        font_style='Caption',
+                        theme_text_color='Secondary',
+                        adaptive_height=True,
+                    )
+                )
+                card.add_widget(info)
+                card.add_widget(
+                    MDIcon(
+                        icon='restore',
+                        theme_text_color='Custom',
+                        text_color=(0.09, 0.44, 0.84, 1),
+                        font_size='21sp',
+                        size_hint=(None, None),
+                        size=(dp(24), dp(24)),
+                        pos_hint={'center_y': 0.5},
+                    )
+                )
+                lst.add_widget(card)
+
+        scroll.add_widget(lst)
+        content.add_widget(scroll)
+
+        def _open_other_picker(*_):
+            if getattr(self, 'filter_dialog', None):
+                try:
+                    self.filter_dialog.dismiss()
+                except Exception:
+                    pass
+                self.filter_dialog = None
+            self._pick_backup_file_from_device(self._parse_and_confirm_backup_bytes)
+
+        btns = MDBoxLayout(orientation='horizontal', spacing=dp(8), size_hint=(1, None), height=dp(48))
+        btns.add_widget(
+            self._ui_card_btn(
+                'ANNULER',
+                (0.92, 0.93, 0.95, 1),
+                text_color=(0.35, 0.35, 0.4, 1),
+                size_hint_x=0.36,
+                font_size='12.5sp',
+                on_release=lambda x: self.filter_dialog.dismiss() if getattr(self, 'filter_dialog', None) else None,
+            )
+        )
+        btns.add_widget(
+            self._ui_card_btn(
+                'AUTRE FICHIER',
+                (0.09, 0.44, 0.84, 1),
+                icon='folder-open-outline',
+                size_hint_x=0.64,
+                font_size='12.5sp',
+                elevation=1,
+                on_release=_open_other_picker,
+            )
+        )
+        content.add_widget(btns)
+
+        self.filter_dialog = MDDialog(
+            title='Restaurer les paramètres',
+            type='custom',
+            content_cls=content,
+            size_hint=(0.95, None),
+            radius=[18, 18, 18, 18],
+            buttons=[],
+        )
+        self._fit_dialog(self.filter_dialog, top_pad=16, side_pad=14, bottom_pad=12, spacer_top=8)
+        self.filter_dialog.open()
+        Clock.schedule_once(lambda dt: setattr(scroll, 'scroll_y', 1.0), 0.05)
+
+    def _select_backup_item_for_restore(self, item: dict):
+        if getattr(self, 'filter_dialog', None):
+            try:
+                self.filter_dialog.dismiss()
+            except Exception:
+                pass
+            self.filter_dialog = None
+
+        filepath = item.get('path', '')
+        uri = item.get('uri')
+
+        def _read_worker():
+            try:
+                raw_bytes = None
+                if filepath and os.path.isfile(filepath):
+                    if os.path.getsize(filepath) > 2 * 1024 * 1024:
+                        Clock.schedule_once(lambda dt: self.notify('Fichier de sauvegarde invalide.', 'error'), 0)
+                        return
+                    with open(filepath, 'rb') as fp:
+                        raw_bytes = fp.read()
+                elif uri is not None and platform == 'android' and PythonActivity is not None:
+                    resolver = PythonActivity.mActivity.getContentResolver()
+                    stream = resolver.openInputStream(uri)
+                    if stream is not None:
+                        chunks = bytearray()
+                        buf = bytearray(16384)
+                        try:
+                            while True:
+                                n = stream.read(buf)
+                                if n == -1:
+                                    break
+                                if n > 0:
+                                    chunks.extend(buf[:n])
+                                    if len(chunks) > 2 * 1024 * 1024:
+                                        break
+                        finally:
+                            try:
+                                stream.close()
+                            except Exception:
+                                pass
+                        raw_bytes = bytes(chunks)
+
+                if not raw_bytes:
+                    Clock.schedule_once(lambda dt: self.notify('Fichier introuvable.', 'error'), 0)
+                    return
+                self._parse_and_confirm_backup_bytes(raw_bytes)
+            except Exception as exc:
+                Clock.schedule_once(lambda dt, e=exc: self.notify(f'Erreur lecture fichier : {e}', 'error'), 0)
+
+        threading.Thread(target=_read_worker, daemon=True).start()
+
+    def _parse_and_confirm_backup_bytes(self, raw_bytes: bytes):
+        def _parse_worker():
+            try:
+                if not raw_bytes or len(raw_bytes) > 2 * 1024 * 1024:
+                    Clock.schedule_once(lambda dt: self.notify('Fichier de sauvegarde invalide.', 'error'), 0)
+                    return
+                parsed = json.loads(raw_bytes.decode('utf-8-sig'))
+                if not isinstance(parsed, dict):
+                    Clock.schedule_once(lambda dt: self.notify('Format de fichier invalide.', 'error'), 0)
+                    return
+
+                if isinstance(parsed.get('settings'), dict):
+                    raw_settings = parsed['settings']
+                else:
+                    raw_settings = parsed
+
+                clean_settings = {}
+                for key in self._BACKUP_SETTINGS_KEYS:
+                    if key == 'license':
+                        continue
+                    val = raw_settings.get(key)
+                    if isinstance(val, dict):
+                        clean_settings[key] = {k: v for k, v in val.items() if k != 'activ_key'}
+
+                if not clean_settings:
+                    Clock.schedule_once(lambda dt: self.notify('Aucun paramètre valide trouvé dans ce fichier.', 'error'), 0)
+                    return
+
+                def _show_confirm(dt):
+                    self.del_conf_dialog = self._ui_confirm_dialog(
+                        title='Restauration des paramètres',
+                        message='Voulez-vous restaurer les paramètres ?',
+                        confirm_text='RESTAURER',
+                        cancel_text='ANNULER',
+                        icon='restore',
+                        confirm_icon='check-circle-outline',
+                        accent_color=(0.09, 0.44, 0.84, 1),
+                        soft_bg=(0.94, 0.97, 1, 1),
+                        border_color=(0.76, 0.85, 0.96, 1),
+                        on_confirm=lambda: Clock.schedule_once(lambda d2: self._apply_imported_settings(clean_settings), 0.12),
+                    )
+
+                Clock.schedule_once(_show_confirm, 0)
+            except Exception:
+                Clock.schedule_once(lambda dt: self.notify('Impossible de lire ce fichier.', 'error'), 0)
+
+        threading.Thread(target=_parse_worker, daemon=True).start()
+
+    def _apply_imported_settings(self, clean_settings: dict):
+        if getattr(self, '_is_restoring_settings', False):
+            return
+        self._is_restoring_settings = True
+
+        if getattr(self, 'dialog', None):
+            try:
+                self.dialog.dismiss()
+            except Exception:
+                pass
+            self.dialog = None
+
+        loading_content = MDBoxLayout(
+            orientation='vertical',
+            spacing=dp(12),
+            padding=[0, dp(4), 0, dp(4)],
+            size_hint_y=None,
+            adaptive_height=True,
+        )
+        badge = self._ui_icon_pill('restore', (0.90, 0.95, 1, 1), (0.09, 0.44, 0.84, 1), size_dp=56, radius=28, icon_size='28sp')
+        badge.pos_hint = {'center_x': 0.5}
+        loading_content.add_widget(badge)
+        loading_content.add_widget(MDLabel(text='Restauration des paramètres', halign='center', font_style='H6', bold=True, theme_text_color='Primary', size_hint_y=None, height=dp(28)))
+
+        bar_card = MDCard(
+            orientation='vertical',
+            size_hint=(1, None),
+            adaptive_height=True,
+            radius=[12],
+            elevation=0,
+            md_bg_color=(0.96, 0.97, 0.99, 1),
+            line_color=(0.86, 0.89, 0.94, 1),
+            line_width=1,
+            padding=[dp(12), dp(12)],
+            spacing=dp(8),
+        )
+        lbl_step = MDLabel(text='Restauration des paramètres...', theme_text_color='Primary', font_style='Caption', bold=True, halign='center', size_hint_y=None, height=dp(20))
+        prog_bar = MDProgressBar(value=10, max=100, size_hint_y=None, height=dp(8), color=(0.09, 0.44, 0.84, 1), back_color=(0.86, 0.89, 0.94, 1))
+        lbl_detail = MDLabel(text='10%', theme_text_color='Secondary', font_style='Caption', bold=True, halign='center', size_hint_y=None, height=dp(18))
+        for w in (lbl_step, prog_bar, lbl_detail):
+            bar_card.add_widget(w)
+        loading_content.add_widget(bar_card)
+
+        restore_dlg = MDDialog(
+            title='',
+            type='custom',
+            content_cls=loading_content,
+            auto_dismiss=False,
+            size_hint=(0.90, None),
+            radius=[20, 20, 20, 20],
+            buttons=[],
+        )
+        self._fit_dialog(restore_dlg, top_pad=16, side_pad=14, bottom_pad=14, spacer_top=0)
+
+        def _set_progress(pct: float):
+            def _ui(dt):
+                lbl_detail.text = f'{int(pct)}%'
+                Animation.cancel_all(prog_bar)
+                Animation(value=pct, duration=0.14).start(prog_bar)
+            Clock.schedule_once(_ui, 0)
+
+        def _worker():
+            try:
+                _set_progress(30)
+                time.sleep(0.12)
+
+                _set_progress(60)
+                store_lock = getattr(self.store, '_lock', None)
+                if store_lock is not None:
+                    with store_lock:
+                        for key, val in clean_settings.items():
+                            if key == 'license' or key not in self._BACKUP_SETTINGS_KEYS:
+                                continue
+                            if isinstance(val, dict):
+                                self.store.store_put(key, dict(val))
+                        self.store.store_sync()
+                else:
+                    for key, val in clean_settings.items():
+                        if key == 'license' or key not in self._BACKUP_SETTINGS_KEYS:
+                            continue
+                        if isinstance(val, dict):
+                            self.store.put(key, **val)
+
+                _set_progress(85)
+                time.sleep(0.10)
+
+                def _apply_ui_step(dt):
+                    try:
+                        if self.store.exists('print_header'):
+                            ph_conf = self.store.get('print_header')
+                            self.allow_negative_stock = bool(ph_conf.get('allow_negative_stock', False))
+                            self.show_default_product = bool(ph_conf.get('show_default_product', False))
+                            self.maps_enabled = bool(ph_conf.get('maps_enabled', False))
+                            self.promotions_enabled = bool(ph_conf.get('promotions_enabled', False))
+
+                        if self.store.exists('config'):
+                            conf = self.store.get('config')
+                            self.local_server_ip = conf.get('ip', '192.168.1.100')
+                            self.external_server_ip = conf.get('ext_ip', '')
+                            self.is_seller_mode = bool(conf.get('seller_mode', False))
+
+                        if self.store.exists('screen_config'):
+                            keep_on = bool(self.store.get('screen_config').get('keep_on', True))
+                            if platform == 'android':
+                                self.set_screen_keep_alive(keep_on)
+
+                        if self.store.exists('gps_config'):
+                            if self.store.get('gps_config').get('enabled', True):
+                                self.start_gps_service(ask_permission=False)
+                            else:
+                                self.stop_gps_service()
+
+                        if self.store.exists('credentials'):
+                            creds = self.store.get('credentials')
+                            saved_u = creds.get('username', '')
+                            saved_p = creds.get('password', '')
+                            self.user_sales_mode = creds.get('sales_mode', LOC_STORE)
+                            if saved_u:
+                                self.current_user_name = saved_u
+                            if getattr(self, 'username_field', None):
+                                self.username_field.set_raw_value(saved_u)
+                            if getattr(self, 'password_field', None):
+                                self.password_field.set_raw_value(saved_p)
+
+                        self.apply_active_server()
+                        self.update_location_display()
+                        if self.sm and self.sm.current == 'dashboard':
+                            self.update_dashboard_layout()
+
+                        lbl_detail.text = '100%'
+                        Animation.cancel_all(prog_bar)
+                        Animation(value=100, duration=0.14).start(prog_bar)
+
+                        def _close_progress(dt2):
+                            try:
+                                restore_dlg.dismiss()
+                            except Exception:
+                                pass
+
+                            def _reopen_settings(dt3):
+                                self._is_restoring_settings = False
+                                self.open_ip_settings()
+                                self.notify('Paramètres restaurés avec succès', 'success')
+
+                            Clock.schedule_once(_reopen_settings, 0.25)
+
+                        Clock.schedule_once(_close_progress, 0.35)
+                    except Exception as ui_exc:
+                        self._is_restoring_settings = False
+                        try:
+                            restore_dlg.dismiss()
+                        except Exception:
+                            pass
+                        self.notify(f'Erreur restauration : {ui_exc}', 'error')
+
+                Clock.schedule_once(_apply_ui_step, 0.05)
+            except Exception as exc:
+                def _on_err(dt, e=exc):
+                    self._is_restoring_settings = False
+                    try:
+                        restore_dlg.dismiss()
+                    except Exception:
+                        pass
+                    self.notify(f'Erreur restauration : {e}', 'error')
+                Clock.schedule_once(_on_err, 0)
+
+        def _open_and_start(dt):
+            restore_dlg.open()
+            threading.Thread(target=_worker, daemon=True).start()
+
+        Clock.schedule_once(_open_and_start, 0.18)
+
+    def _pick_backup_file_from_device(self, on_loaded):
+        if platform == 'android':
+            try:
+                from android import activity as android_activity
+                from jnius import autoclass
+
+                Intent = autoclass('android.content.Intent')
+                StringCls = autoclass('java.lang.String')
+                act = PythonActivity.mActivity if PythonActivity is not None else autoclass('org.kivy.android.PythonActivity').mActivity
+                if act is None:
+                    self.notify('Activité Android indisponible.', 'error')
+                    return
+
+                req_id = 7403
+
+                def _on_res(req_code, res_code, intent_data):
+                    if req_code != req_id:
+                        return
+                    try:
+                        android_activity.unbind(on_activity_result=_on_res)
+                    except Exception:
+                        pass
+                    if res_code != -1 or intent_data is None:
+                        return
+                    uri = intent_data.getData()
+                    if uri is None:
+                        return
+
+                    def _worker():
+                        try:
+                            resolver = act.getContentResolver()
+                            stream = resolver.openInputStream(uri)
+                            if stream is None:
+                                Clock.schedule_once(lambda dt: self.notify('Impossible de lire le fichier.', 'error'), 0)
+                                return
+                            chunks = bytearray()
+                            buf = bytearray(16384)
+                            try:
+                                while True:
+                                    n = stream.read(buf)
+                                    if n == -1:
+                                        break
+                                    if n > 0:
+                                        chunks.extend(buf[:n])
+                                        if len(chunks) > 2 * 1024 * 1024:
+                                            break
+                            finally:
+                                try:
+                                    stream.close()
+                                except Exception:
+                                    pass
+                            raw_bytes = bytes(chunks)
+                            Clock.schedule_once(lambda dt: on_loaded(raw_bytes), 0)
+                        except Exception as ex:
+                            Clock.schedule_once(lambda dt, e=ex: self.notify(f'Erreur lecture fichier : {e}', 'error'), 0)
+
+                    threading.Thread(target=_worker, daemon=True).start()
+
+                android_activity.bind(on_activity_result=_on_res)
+                pick_intent = Intent(Intent.ACTION_GET_CONTENT)
+                pick_intent.setType('*/*')
+                pick_intent.addCategory(Intent.CATEGORY_OPENABLE)
+                pick_intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                act.startActivityForResult(Intent.createChooser(pick_intent, StringCls('Choisir un fichier de sauvegarde')), req_id)
+            except Exception as exc:
+                self.notify(f'Erreur sélection fichier : {exc}', 'error')
+            return
+
+        if platform == 'win':
+            def _win_pick_worker():
+                com_init = False
+                try:
+                    import ctypes
+                    from ctypes import wintypes
+
+                    try:
+                        hr = ctypes.windll.ole32.CoInitialize(None)
+                        com_init = hr in (0, 1)
+                    except Exception:
+                        pass
+
+                    class OPENFILENAMEW(ctypes.Structure):
+                        _fields_ = [
+                            ('lStructSize', wintypes.DWORD),
+                            ('hwndOwner', wintypes.HWND),
+                            ('hInstance', wintypes.HINSTANCE),
+                            ('lpstrFilter', wintypes.LPCWSTR),
+                            ('lpstrCustomFilter', wintypes.LPWSTR),
+                            ('nMaxCustFilter', wintypes.DWORD),
+                            ('nFilterIndex', wintypes.DWORD),
+                            ('lpstrFile', wintypes.LPWSTR),
+                            ('nMaxFile', wintypes.DWORD),
+                            ('lpstrFileTitle', wintypes.LPWSTR),
+                            ('nMaxFileTitle', wintypes.DWORD),
+                            ('lpstrInitialDir', wintypes.LPCWSTR),
+                            ('lpstrTitle', wintypes.LPCWSTR),
+                            ('Flags', wintypes.DWORD),
+                            ('nFileOffset', wintypes.WORD),
+                            ('nFileExtension', wintypes.WORD),
+                            ('lpstrDefExt', wintypes.LPCWSTR),
+                            ('lCustData', wintypes.LPARAM),
+                            ('lpfnHook', ctypes.c_void_p),
+                            ('lpTemplateName', wintypes.LPCWSTR),
+                            ('pvReserved', ctypes.c_void_p),
+                            ('dwReserved', wintypes.DWORD),
+                            ('FlagsEx', wintypes.DWORD),
+                        ]
+
+                    buf = ctypes.create_unicode_buffer(1024)
+                    ofn = OPENFILENAMEW()
+                    ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+                    ofn.hwndOwner = None
+                    ofn.lpstrFilter = 'Fichiers de sauvegarde (*.json)\x00*.json\x00Tous (*.*)\x00*.*\x00\x00'
+                    ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
+                    ofn.nMaxFile = 1024
+                    ofn.lpstrInitialDir = os.path.join(os.path.expanduser('~'), 'Downloads')
+                    ofn.lpstrTitle = 'Choisir un fichier de sauvegarde'
+                    ofn.Flags = 0x00001000 | 0x00000800 | 0x00000008
+                    if ctypes.windll.comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
+                        chosen = buf.value
+                        if chosen and os.path.exists(chosen):
+                            with open(chosen, 'rb') as fp:
+                                raw_bytes = fp.read()
+                            Clock.schedule_once(lambda dt: on_loaded(raw_bytes), 0)
+                except Exception as exc:
+                    Clock.schedule_once(lambda dt, e=exc: self.notify(f'Erreur lecture fichier : {e}', 'error'), 0)
+                finally:
+                    if com_init:
+                        try:
+                            import ctypes
+                            ctypes.windll.ole32.CoUninitialize()
+                        except Exception:
+                            pass
+
+            threading.Thread(target=_win_pick_worker, daemon=True).start()
+            return
+
+        from kivy.uix.filechooser import FileChooserIconView
+        fc_box = MDBoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None, height=min(dp(440), Window.height * 0.72))
+        start_dir = os.path.join(os.path.expanduser('~'), 'Downloads')
+        if not os.path.isdir(start_dir):
+            start_dir = os.path.expanduser('~')
+        fc = FileChooserIconView(path=start_dir, filters=['*.json'])
+        fc_box.add_widget(fc)
+        fc_dlg_ref = {'dlg': None}
+
+        def _confirm_fc(*_):
+            if fc.selection:
+                chosen = fc.selection[0]
+                if fc_dlg_ref['dlg']:
+                    fc_dlg_ref['dlg'].dismiss()
+                try:
+                    with open(chosen, 'rb') as fp:
+                        raw_bytes = fp.read()
+                    on_loaded(raw_bytes)
+                except Exception as exc:
+                    self.notify(f'Erreur lecture fichier : {exc}', 'error')
+
+        fc_btns = MDBoxLayout(orientation='horizontal', spacing=dp(8), size_hint=(1, None), height=dp(44))
+        fc_btns.add_widget(self._ui_card_btn('ANNULER', (0.92, 0.93, 0.95, 1), text_color=(0.35, 0.35, 0.4, 1), size_hint_x=0.45, height=44, on_release=lambda *a: fc_dlg_ref['dlg'].dismiss() if fc_dlg_ref['dlg'] else None))
+        fc_btns.add_widget(self._ui_card_btn('CHOISIR', (0.09, 0.44, 0.84, 1), icon='check', size_hint_x=0.55, height=44, on_release=_confirm_fc))
+        fc_box.add_widget(fc_btns)
+        fc_dlg = MDDialog(title='Choisir un fichier de sauvegarde', type='custom', content_cls=fc_box, size_hint=(0.94, None), radius=[18, 18, 18, 18], buttons=[])
+        fc_dlg_ref['dlg'] = fc_dlg
+        self._fit_dialog(fc_dlg)
+        fc_dlg.open()
 
     def toggle_auto_print_setting(self, instance, value: bool):
         conf = self.store.get('printer_config') if self.store.exists('printer_config') else {}
