@@ -3612,7 +3612,9 @@ class StockApp(MDApp):
         if self.store.exists('screen_config'):
             keep_on = self.store.get('screen_config').get('keep_on', True)
         Clock.schedule_once(lambda dt: self.set_screen_keep_alive(keep_on), 1)
-        Clock.schedule_once(self._deferred_start, 3.0 if waiting_storage_perm else 0.5)
+        self._deferred_start_ev = Clock.schedule_once(
+            self._deferred_start, 20.0 if waiting_storage_perm else 0.5
+        )
 
     def _patch_kivy_async_image(self):
         try:
@@ -3688,15 +3690,28 @@ class StockApp(MDApp):
             if self.store and self.store.exists('screen_config'):
                 keep_on = self.store.get('screen_config').get('keep_on', True)
             self.set_screen_keep_alive(keep_on)
-            self.start_gps_service()
+            self.start_gps_service(ask_permission=False)
             self.sync_gps_data()
-            Clock.schedule_once(lambda dt: self._recheck_license_after_permissions(), 0.2)
+            if getattr(self, '_awaiting_manage_storage', False):
+                self._awaiting_manage_storage = False
+                if not getattr(self, '_deferred_started', False):
+                    Clock.schedule_once(self._deferred_start, 0.15)
+                else:
+                    Clock.schedule_once(lambda dt: self._recheck_license_after_permissions(), 0.15)
+            else:
+                Clock.schedule_once(lambda dt: self._recheck_license_after_permissions(), 0.2)
         return True
 
     def on_stop(self):
         self.stop_gps_service()
 
     def _deferred_start(self, dt):
+        ev = getattr(self, '_deferred_start_ev', None)
+        if ev is not None:
+            ev.cancel()
+            self._deferred_start_ev = None
+        if getattr(self, '_awaiting_manage_storage', False):
+            return
         if getattr(self, '_deferred_started', False):
             return
         self._deferred_started = True
@@ -3755,6 +3770,8 @@ class StockApp(MDApp):
                 Permission.CAMERA,
             ]
             waiting_storage = False
+            self._pending_manage_storage_prompt = False
+
             if version_cls.SDK_INT <= 32:
                 perms.extend([Permission.READ_EXTERNAL_STORAGE, Permission.WRITE_EXTERNAL_STORAGE])
                 if not (
@@ -3767,7 +3784,6 @@ class StockApp(MDApp):
                     'android.permission.BLUETOOTH_CONNECT',
                     'android.permission.BLUETOOTH_SCAN',
                 ])
-            request_permissions(perms, self._on_android_permissions_result)
 
             already_activated = bool(
                 self.store
@@ -3783,26 +3799,69 @@ class StockApp(MDApp):
                         pkg_info = act.getPackageManager().getPackageInfo(pkg_name, 4096)
                         req_perms = [str(p) for p in (getattr(pkg_info, 'requestedPermissions', None) or [])]
                         if 'android.permission.MANAGE_EXTERNAL_STORAGE' in req_perms:
-                            Intent = autoclass('android.content.Intent')
-                            Settings = autoclass('android.provider.Settings')
-                            Uri = autoclass('android.net.Uri')
-                            try:
-                                intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
-                                intent.setData(Uri.parse(f'package:{pkg_name}'))
-                                act.startActivity(intent)
-                            except Exception:
-                                intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                                act.startActivity(intent)
+                            self._pending_manage_storage_prompt = True
                             waiting_storage = True
 
+            all_runtime_granted = all(check_permission(p) for p in perms)
+            if all_runtime_granted:
+                if self._pending_manage_storage_prompt:
+                    Clock.schedule_once(lambda dt: self._prompt_manage_external_storage(), 0.15)
+                return waiting_storage
+
+            request_permissions(perms, self._on_android_permissions_result)
             return waiting_storage
         except Exception:
+            return False
+
+    def _prompt_manage_external_storage(self):
+        if platform != 'android':
+            return False
+        self._pending_manage_storage_prompt = False
+        try:
+            from jnius import autoclass
+            version_cls = autoclass('android.os.Build$VERSION')
+            if version_cls.SDK_INT < 30:
+                return False
+            env_cls = autoclass('android.os.Environment')
+            if env_cls.isExternalStorageManager():
+                return False
+            act = PythonActivity.mActivity if PythonActivity is not None else autoclass('org.kivy.android.PythonActivity').mActivity
+            if act is None:
+                return False
+            pkg_name = str(act.getPackageName())
+            pkg_info = act.getPackageManager().getPackageInfo(pkg_name, 4096)
+            req_perms = [str(p) for p in (getattr(pkg_info, 'requestedPermissions', None) or [])]
+            if 'android.permission.MANAGE_EXTERNAL_STORAGE' not in req_perms:
+                return False
+
+            ev = getattr(self, '_deferred_start_ev', None)
+            if ev is not None:
+                ev.cancel()
+                self._deferred_start_ev = None
+            self._awaiting_manage_storage = True
+
+            Intent = autoclass('android.content.Intent')
+            Settings = autoclass('android.provider.Settings')
+            Uri = autoclass('android.net.Uri')
+            try:
+                intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+                intent.setData(Uri.parse(f'package:{pkg_name}'))
+                act.startActivity(intent)
+            except Exception:
+                intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                act.startActivity(intent)
+            return True
+        except Exception:
+            self._awaiting_manage_storage = False
             return False
 
     def _on_android_permissions_result(self, permissions, grants):
         Clock.schedule_once(lambda dt: self._on_permissions_main_thread(), 0.05)
 
     def _on_permissions_main_thread(self):
+        if getattr(self, '_pending_manage_storage_prompt', False):
+            if self._prompt_manage_external_storage():
+                return
         if not getattr(self, '_deferred_started', False):
             self._deferred_start(0)
         else:
@@ -3919,6 +3978,83 @@ class StockApp(MDApp):
                 paths.append(dl_lic)
         return paths
 
+    def _read_mediastore_license_sources(self) -> list:
+        sources = []
+        if platform != 'android':
+            return sources
+        try:
+            from jnius import autoclass
+            version_cls = autoclass('android.os.Build$VERSION')
+            if version_cls.SDK_INT < 29:
+                return sources
+            act = PythonActivity.mActivity if PythonActivity is not None else autoclass('org.kivy.android.PythonActivity').mActivity
+            if act is None:
+                return sources
+            resolver = act.getContentResolver()
+            MediaStoreDownloads = autoclass('android.provider.MediaStore$Downloads')
+            MediaColumns = autoclass('android.provider.MediaStore$MediaColumns')
+            ContentUris = autoclass('android.content.ContentUris')
+
+            seen_uris = set()
+            for exact_name in ('MagPro_Vendeur_Licence.json', '.magpro_vendeur_sys.dat'):
+                cursor = None
+                try:
+                    cursor = resolver.query(
+                        MediaStoreDownloads.EXTERNAL_CONTENT_URI,
+                        ['_id', MediaColumns.DISPLAY_NAME],
+                        f'{MediaColumns.DISPLAY_NAME} = ?',
+                        [exact_name],
+                        f'{MediaColumns.DATE_MODIFIED} DESC',
+                    )
+                    if cursor is None:
+                        continue
+                    idx_id = cursor.getColumnIndex('_id')
+                    while cursor.moveToNext():
+                        row_id = cursor.getLong(idx_id)
+                        item_uri = ContentUris.withAppendedId(MediaStoreDownloads.EXTERNAL_CONTENT_URI, row_id)
+                        u_str = str(item_uri.toString())
+                        if u_str in seen_uris:
+                            continue
+                        seen_uris.add(u_str)
+                        stream = None
+                        try:
+                            stream = resolver.openInputStream(item_uri)
+                            if stream is None:
+                                continue
+                            chunks = bytearray()
+                            buf = bytearray(8192)
+                            while True:
+                                n = stream.read(buf)
+                                if n == -1:
+                                    break
+                                if n > 0:
+                                    chunks.extend(buf[:n])
+                                    if len(chunks) > 65536:
+                                        break
+                            if chunks:
+                                parsed = json.loads(bytes(chunks).decode('utf-8-sig'))
+                                if isinstance(parsed, dict):
+                                    sources.append(parsed)
+                        except Exception:
+                            pass
+                        finally:
+                            if stream is not None:
+                                try:
+                                    stream.close()
+                                except Exception:
+                                    pass
+                except Exception:
+                    pass
+                finally:
+                    if cursor is not None:
+                        try:
+                            cursor.close()
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        return sources
+
     def _write_download_license_mediastore(self, payload: dict):
         if platform != 'android' or not payload.get('activ_key'):
             return
@@ -3985,6 +4121,9 @@ class StockApp(MDApp):
             if parsed is not None:
                 sources.append(parsed)
 
+        for ms_src in self._read_mediastore_license_sources():
+            sources.append(ms_src)
+
         prefs = _get_android_vault_prefs()
         if prefs is not None:
             try:
@@ -4035,6 +4174,8 @@ class StockApp(MDApp):
             parsed = _read_json_dict(path)
             if parsed is not None:
                 existing_sources.append(parsed)
+        for ms_src in self._read_mediastore_license_sources():
+            existing_sources.append(ms_src)
         prefs = _get_android_vault_prefs()
         if prefs is not None:
             try:
@@ -4081,18 +4222,21 @@ class StockApp(MDApp):
         }
         wrote_external_directly = False
         for path in self._get_persistent_paths():
+            is_lic_file = os.path.basename(path) == 'MagPro_Vendeur_Licence.json'
+            if is_lic_file and not merged_key:
+                continue
             try:
                 if _read_json_dict(path) == payload:
-                    if path.endswith('MagPro_Vendeur_Licence.json'):
+                    if is_lic_file:
                         wrote_external_directly = True
                     continue
                 _atomic_write_json(path, payload)
-                if path.endswith('MagPro_Vendeur_Licence.json'):
+                if is_lic_file:
                     wrote_external_directly = True
             except Exception:
                 pass
 
-        if not wrote_external_directly:
+        if merged_key and not wrote_external_directly:
             self._write_download_license_mediastore(payload)
 
         if prefs is not None:
