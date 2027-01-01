@@ -17,7 +17,6 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from PIL import Image, ImageDraw, ImageFont
 
-
 # ======================= 1. ENVIRONNEMENT, JOURNAUX & PONTS MATÉRIELS ANDROID ==========================
 
 DEBUG = False
